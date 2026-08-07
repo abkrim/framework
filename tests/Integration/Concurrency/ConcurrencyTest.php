@@ -5,12 +5,17 @@ namespace Illuminate\Tests\Integration\Concurrency;
 use Exception;
 use Illuminate\Concurrency\ProcessDriver;
 use Illuminate\Concurrency\SyncDriver;
+use Illuminate\Database\QueryException;
+use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Foundation\Application;
 use Illuminate\Process\Factory as ProcessFactory;
 use Illuminate\Support\Facades\Concurrency;
+use InvalidArgumentException;
 use Orchestra\Testbench\TestCase;
+use PDOException;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\RequiresOperatingSystem;
+use RuntimeException;
 
 #[RequiresOperatingSystem('Linux|Darwin')]
 class ConcurrencyTest extends TestCase
@@ -150,6 +155,88 @@ PHP);
         ]);
     }
 
+    public function testRunHandlerProcessErrorWithQueryException()
+    {
+        try {
+            Concurrency::run([
+                fn () => throw new QueryException(
+                    'mariadb',
+                    'insert into "users" ("email") values (?)',
+                    ['taylor@example.com'],
+                    new PDOException('SQLSTATE[23000]: Integrity constraint violation: 1062 Duplicate entry', 23000),
+                ),
+            ]);
+        } catch (QueryException $e) {
+            $this->assertSame('mariadb', $e->getConnectionName());
+            $this->assertSame('insert into "users" ("email") values (?)', $e->getSql());
+            $this->assertSame(['taylor@example.com'], $e->getBindings());
+            $this->assertStringContainsString('Integrity constraint violation', $e->getMessage());
+            $this->assertInstanceOf(PDOException::class, $e->getPrevious());
+            $this->assertSame('SQLSTATE[23000]: Integrity constraint violation: 1062 Duplicate entry', $e->getPrevious()->getMessage());
+
+            return;
+        }
+
+        $this->fail('The expected exception was not thrown.');
+    }
+
+    public function testRunHandlerProcessErrorWithUniqueConstraintViolationException()
+    {
+        try {
+            Concurrency::run([
+                fn () => throw new UniqueConstraintViolationException(
+                    'mariadb',
+                    'insert into "users" ("email") values (?)',
+                    ['taylor@example.com'],
+                    new PDOException('SQLSTATE[23000]: Integrity constraint violation: 1062 Duplicate entry', 23000),
+                ),
+            ]);
+        } catch (UniqueConstraintViolationException $e) {
+            $this->assertSame('mariadb', $e->getConnectionName());
+            $this->assertSame('insert into "users" ("email") values (?)', $e->getSql());
+            $this->assertSame(['taylor@example.com'], $e->getBindings());
+            $this->assertStringContainsString('Integrity constraint violation', $e->getMessage());
+
+            return;
+        }
+
+        $this->fail('The expected exception was not thrown.');
+    }
+
+    public function testRunHandlerProcessErrorPreservesPreviousException()
+    {
+        try {
+            Concurrency::run([
+                fn () => throw new RuntimeException('Outer exception', 0, new InvalidArgumentException('Inner exception')),
+            ]);
+        } catch (RuntimeException $e) {
+            $this->assertSame('Outer exception', $e->getMessage());
+            $this->assertInstanceOf(InvalidArgumentException::class, $e->getPrevious());
+            $this->assertSame('Inner exception', $e->getPrevious()->getMessage());
+
+            return;
+        }
+
+        $this->fail('The expected exception was not thrown.');
+    }
+
+    public function testRunHandlerProcessErrorWithUnreconstructableException()
+    {
+        try {
+            Concurrency::run([
+                fn () => throw new ExceptionWithUnreconstructableParam('secret-token'),
+            ]);
+        } catch (Exception $e) {
+            $this->assertSame(Exception::class, get_class($e));
+            $this->assertStringContainsString(ExceptionWithUnreconstructableParam::class, $e->getMessage());
+            $this->assertStringContainsString('Authentication failed', $e->getMessage());
+
+            return;
+        }
+
+        $this->fail('The expected exception was not thrown.');
+    }
+
     #[DataProvider('falseyExceptionParameters')]
     public function testRunHandlerProcessErrorWithFalseyParam(int|bool|string $value)
     {
@@ -238,5 +325,13 @@ class ExceptionWithFalseyParam extends Exception
     public function __construct(public int|bool|string $value)
     {
         parent::__construct('Exception with falsey parameter');
+    }
+}
+
+class ExceptionWithUnreconstructableParam extends Exception
+{
+    public function __construct(string $token)
+    {
+        parent::__construct('Authentication failed');
     }
 }

@@ -4,6 +4,8 @@ namespace Illuminate\Concurrency\Console;
 
 use Illuminate\Console\Command;
 use ReflectionClass;
+use ReflectionParameter;
+use ReflectionProperty;
 use Symfony\Component\Console\Attribute\AsCommand;
 use Throwable;
 
@@ -54,28 +56,77 @@ class InvokeSerializedClosureCommand extends Command
         } catch (Throwable $e) {
             report($e);
 
-            $reflection = new ReflectionClass($e);
-            $constructor = $reflection->getConstructor();
-            $parameters = [];
+            $this->output->write(json_encode($this->captureException($e)));
+        }
+    }
 
-            if ($constructor) {
-                $declaringClass = $constructor->getDeclaringClass()->getName();
+    /**
+     * Capture the given exception so it can be reconstructed by the parent process.
+     */
+    protected function captureException(Throwable $e): array
+    {
+        $reflection = new ReflectionClass($e);
+        $constructor = $reflection->getConstructor();
 
-                if ($declaringClass === $reflection->getName()) {
-                    foreach ($constructor->getParameters() as $parameter) {
-                        $parameters[$parameter->name] = $e->{$parameter->name} ?? null;
-                    }
+        $parameters = [];
+        $reconstructable = true;
+
+        if ($constructor) {
+            foreach ($constructor->getParameters() as $parameter) {
+                if ($parameter->isVariadic()) {
+                    continue;
                 }
+
+                $value = $this->captureExceptionParameter($e, $reflection, $parameter);
+
+                if (is_null($value) && ! $parameter->isDefaultValueAvailable()) {
+                    $reconstructable = false;
+                }
+
+                $parameters[$parameter->name] = $value instanceof Throwable
+                    ? $this->captureException($value)
+                    : $value;
+            }
+        }
+
+        return [
+            'successful' => false,
+            'exception' => $reflection->getName(),
+            'message' => $e->getMessage(),
+            'file' => $e->getFile(),
+            'line' => $e->getLine(),
+            'parameters' => $parameters,
+            'reconstructable' => $reconstructable,
+        ];
+    }
+
+    /**
+     * Capture the value of the given constructor parameter from the exception instance.
+     */
+    protected function captureExceptionParameter(Throwable $e, ReflectionClass $reflection, ReflectionParameter $parameter): mixed
+    {
+        $property = $this->resolveExceptionProperty($reflection, $parameter->name);
+
+        if (is_null($property) || $property->isStatic() || ! $property->isInitialized($e)) {
+            return null;
+        }
+
+        return $property->getValue($e);
+    }
+
+    /**
+     * Resolve the property with the given name from the exception's class hierarchy.
+     */
+    protected function resolveExceptionProperty(ReflectionClass $reflection, string $name): ?ReflectionProperty
+    {
+        while ($reflection) {
+            if ($reflection->hasProperty($name)) {
+                return $reflection->getProperty($name);
             }
 
-            $this->output->write(json_encode([
-                'successful' => false,
-                'exception' => get_class($e),
-                'message' => $e->getMessage(),
-                'file' => $e->getFile(),
-                'line' => $e->getLine(),
-                'parameters' => $parameters,
-            ]));
+            $reflection = $reflection->getParentClass();
         }
+
+        return null;
     }
 }

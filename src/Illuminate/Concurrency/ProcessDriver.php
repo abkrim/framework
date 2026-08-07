@@ -12,6 +12,7 @@ use Illuminate\Process\Pool;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Defer\DeferredCallback;
 use Laravel\SerializableClosure\SerializableClosure;
+use Throwable;
 
 use function Illuminate\Support\defer;
 
@@ -62,15 +63,34 @@ class ProcessDriver implements Driver
             $result = json_decode($output, true);
 
             if (! $result['successful']) {
-                throw new $result['exception'](
-                    ...(! empty(array_filter($result['parameters'], fn ($parameter) => ! is_null($parameter)))
-                        ? $result['parameters']
-                        : [$result['message']])
-                );
+                throw $this->reconstructException($result);
             }
 
             return [$key => unserialize($result['result'])];
         })->all();
+    }
+
+    /**
+     * Reconstruct the exception that was thrown by the child process.
+     */
+    protected function reconstructException(array $result): Throwable
+    {
+        if (! $result['reconstructable']) {
+            return new Exception($result['exception'].': '.$result['message']);
+        }
+
+        $parameters = array_map(
+            fn ($parameter) => is_array($parameter) && isset($parameter['exception'], $parameter['parameters'])
+                ? $this->reconstructException($parameter)
+                : $parameter,
+            $result['parameters'],
+        );
+
+        return new $result['exception'](
+            ...(! empty(array_filter($parameters, fn ($parameter) => ! is_null($parameter)))
+                ? $parameters
+                : [$result['message']])
+        );
     }
 
     /**
